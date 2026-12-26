@@ -1,0 +1,17 @@
+# 本仓库只跟踪 dsh-quick-screenshot 插件
+# 其余文件（NapCat、efmi-info、设计素材等）全部保留在本地，不进入 Git
+/*
+!/dsh-quick-screenshot/
+!/.gitignore
+
+# 系统文件
+desktop.ini
+Thumbs.db
+.DS_Store
+
+# 依赖与临时文件
+node_modules/
+__pycache__/
+*.log
+.env
+.env.*

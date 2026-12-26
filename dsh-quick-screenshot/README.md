@@ -1,0 +1,85 @@
+# Quick screenshot for DSH
+
+Adds three ways to start a capture:
+
+- The **Screenshot** button in the message composer.
+- **Ctrl+Shift+S** while the DSH desktop window is active. The binding is editable
+  in DSH's shortcut settings.
+- Right-click the **DeepSeek Harness** icon in the taskbar notification area and
+  choose **截屏并添加到对话** (Chinese UI) or **Take screenshot and add to chat**.
+
+The button and shortcut capture the display holding the DSH window, so DSH's
+own window appears in that preview and can be cropped out. The tray entry is
+for when another app is active: it captures the whole virtual desktop first,
+then brings DSH forward with the picker.
+
+A selection dialog opens after the capture. Drag over the preview to choose a
+region, or add the whole capture without dragging. The resulting PNG is added
+to the current conversation's attachment tray as an unsent draft, keeping any
+text already in the composer. Escape cancels; Enter adds the selection (or the
+whole image). Nothing is sent automatically.
+
+## Speed
+
+The Host starts one persistent PowerShell/GDI+ capture worker when the plugin
+loads, instead of starting PowerShell and compiling its Win32 helper on every
+click. On this machine, helper capture went from roughly 650 ms per shot to
+about 65 ms after the one-time worker start (about 0.8 s). The tray path also
+waits about 70 ms for the native menu to close before it captures. The hidden
+worker remains as one PowerShell process while DSH and the plugin are loaded,
+using about 74 MB working set on this machine in exchange for warm captures.
+
+## Desktop tray integration
+
+DSH 0.4.0-alpha.2 builds the Harness tray menu inline in its Desktop main bundle
+and exposes no tray-menu extension point. The `desktop/tray.cjs` companion adds
+one item to that same menu without creating a second tray icon. It calls the
+installed Client plugin through a small page bridge, waits for the screenshot
+to be taken, then raises DSH so the picker is visible.
+
+[`desktop/apply-main-hook.mjs`](desktop/apply-main-hook.mjs) installs the required
+top-level hook into the installed `resources/app.asar` and copies `tray.cjs`
+next to it in `resources/app.asar.unpacked/`. The script keeps the archive size,
+offsets, and all other files intact and updates the changed file's ASAR
+integrity record. It is idempotent; pass `--revert` to remove the hook.
+
+The installer can run while DSH is open; its change takes effect at the next
+DSH launch. The hook is already applied on this machine. **Restart DSH once** to
+load the tray menu item. If a DSH update replaces `app.asar`, or
+`desktop/tray.cjs` is updated, run the script again from the plugin directory:
+
+```powershell
+node desktop/apply-main-hook.mjs
+```
+
+After running `--revert` and restarting DSH, the tray menu returns to its
+original two items. Removing only the plugin leaves the tray item in place; run
+`--revert` too. If DSH fails to start after applying the hook, run the same
+script with `--revert` from a terminal, or reinstall DSH; the script changes
+only one top-level statement (kept the same byte length as the comment it
+replaces) in `lib/main.js`.
+
+## Requirements and limits
+
+- Windows Desktop only. The host captures through Windows PowerShell and
+  System.Drawing, so no extra package or screen-sharing permission is needed.
+- The shortcut only runs while the DSH desktop window is active. It is not an
+  operating-system-wide global hotkey.
+- For the button and shortcut, the picker uses the display where the foreground
+  window is located; other windows on that display may be visible. The tray
+  entry captures every display on the virtual desktop.
+- The tray entry brings DSH to the foreground after the capture so the picker is
+  visible.
+- Choosing a custom region needs a mouse, pen, or touch pointer. The button,
+  whole-image add, cancel flow, and message composer remain keyboard accessible.
+- The plugin does not save screenshots to its own files. Adding one creates a
+  normal DSH image draft, which follows DSH's native upload, staging, and
+  retention rules; removing it from the attachment tray only ends that draft.
+  During capture the helper briefly writes a PNG under `%TEMP%` and deletes it
+  immediately after reading it into memory.
+
+## Disable
+
+Turn off **Quick screenshot** in DSH's plugin manager, or remove the bundle. The
+independently installed tray entry can be removed separately with
+`node desktop/apply-main-hook.mjs --revert`.
