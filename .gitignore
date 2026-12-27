@@ -2,6 +2,7 @@
 # 其余文件（NapCat、efmi-info、设计素材等）全部保留在本地，不进入 Git
 /*
 !/dsh-quick-screenshot/
+!/README.md
 !/.gitignore
 
 # 系统文件
