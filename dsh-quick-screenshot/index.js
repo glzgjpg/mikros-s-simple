@@ -1,21 +1,27 @@
 /**
  * Host half of the quick-screenshot bundle.
  *
- * A long-lived PowerShell helper initializes GDI+ once, then answers capture
- * requests from the browser half. The screenshot stays in memory until the
- * browser has cropped it and passed it through the normal attachment intake.
+ * A small compiled C# helper initializes GDI+ once, then answers capture
+ * requests from the browser half. It is started on demand and exits after a
+ * short idle period, so an unused plugin keeps no capture process in memory.
+ * The screenshot stays in memory until the browser has cropped it and passed
+ * it through the normal attachment intake.
  */
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { readFile, rm } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { access, mkdir, readFile, rename, rm } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
+const helperSource = fileURLToPath(new URL('./capture-helper.cs', import.meta.url))
 const helperScript = fileURLToPath(new URL('./capture-helper.ps1', import.meta.url))
 const captureRoute = '/api/quick-screenshot/capture'
 const captureHeader = 'x-dsh-quick-screenshot'
 const captureTimeoutMs = 8_000
+const compileTimeoutMs = 5_000
+const idleTimeoutMs = 60_000
 
 /** Browser and Host halves of this bundle share the web server process. */
 export const inject = ['webServer']
@@ -40,9 +46,102 @@ function powershellPath() {
   return join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 }
 
+function exists(path) {
+  return access(path).then(() => true, () => false)
+}
+
+function runCompiler(command, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let stderr = ''
+    const proc = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2000) })
+    const finish = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    const timer = setTimeout(() => {
+      try { proc.kill() } catch {}
+      finish(new Error('capture helper compilation timed out'))
+    }, timeoutMs)
+    timer.unref?.()
+    proc.on('error', (error) => { finish(error) })
+    proc.on('exit', (code, signal) => {
+      if (code === 0) {
+        finish()
+        return
+      }
+      const tail = stderr.trim().slice(-500)
+      finish(new Error(`compiler exited (${signal ?? code})${tail === '' ? '' : `: ${tail}`}`))
+    })
+  })
+}
+
+async function compilerPath() {
+  const root = process.env.SystemRoot || 'C:\\Windows'
+  const frameworks = process.arch === 'ia32' ? ['Framework', 'Framework64'] : ['Framework64', 'Framework']
+  for (const framework of frameworks) {
+    const candidate = join(root, 'Microsoft.NET', framework, 'v4.0.30319', 'csc.exe')
+    if (await exists(candidate)) return candidate
+  }
+  return undefined
+}
+
+async function compileNativeHelper(compiler, executable) {
+  await mkdir(dirname(executable), { recursive: true })
+  // Compile beside the final path so the rename is on the same volume. A
+  // failed or interrupted compilation never leaves a half-written helper.
+  const temporary = `${executable}.${process.pid}.${randomUUID()}.tmp.exe`
+  try {
+    await runCompiler(compiler, [
+      '/nologo', '/optimize+', '/target:exe', `/out:${temporary}`,
+      '/reference:System.dll', '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll',
+      helperSource,
+    ], compileTimeoutMs)
+    try {
+      await rename(temporary, executable)
+    } catch (error) {
+      // Another DSH window may have compiled the same source first.
+      if (!(await exists(executable))) throw error
+    }
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {})
+  }
+}
+
 /**
- * One persistent capture worker. Starting PowerShell and compiling the small
- * Win32 helper once removes that cost from every screenshot.
+ * Prefer a tiny .NET Framework executable using GDI+. It only needs csc.exe,
+ * which ships with Windows/.NET Framework; PowerShell remains a fallback for
+ * locked-down machines where the compiler is unavailable.
+ */
+async function resolveLaunchPlan() {
+  try {
+    const source = await readFile(helperSource)
+    const hash = createHash('sha256').update(source).digest('hex').slice(0, 16)
+    const cacheBase = process.env.LOCALAPPDATA || tmpdir()
+    const executable = join(cacheBase, 'dsh-quick-screenshot', `capture-helper-${hash}.exe`)
+    if (!(await exists(executable))) {
+      const compiler = await compilerPath()
+      if (compiler === undefined) throw new Error('csc.exe was not found')
+      await compileNativeHelper(compiler, executable)
+    }
+    return { command: executable, args: [] }
+  } catch (error) {
+    console.warn('[quick-screenshot] native capture helper unavailable; using PowerShell fallback', error)
+    return {
+      command: powershellPath(),
+      args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helperScript],
+    }
+  }
+}
+
+/**
+ * One on-demand capture worker. The compiled helper stays warm for repeated
+ * screenshots, then exits after a minute of inactivity.
  */
 function createCaptureHelper() {
   let child
@@ -51,6 +150,14 @@ function createCaptureHelper() {
   let stopped = false
   let stderrTail = ''
   let rejectReady
+  let launchPlan
+  let idleTimer
+
+  const clearIdle = () => {
+    if (idleTimer === undefined) return
+    clearTimeout(idleTimer)
+    idleTimer = undefined
+  }
 
   const failPending = (error) => {
     if (pending === undefined) return
@@ -59,13 +166,13 @@ function createCaptureHelper() {
     current.reject(error)
   }
 
-  const start = () => {
-    if (stopped || child !== undefined) return child
-    const proc = spawn(
-      powershellPath(),
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helperScript],
-      { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
-    )
+  const start = async () => {
+    if (stopped || child !== undefined) return
+    // Resolve only once per session; a helper restart reuses the same command.
+    if (launchPlan === undefined) launchPlan = resolveLaunchPlan()
+    const plan = await launchPlan
+    if (stopped || child !== undefined) return
+    const proc = spawn(plan.command, plan.args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
     child = proc
     stderrTail = ''
     proc.stdin.on('error', () => {})
@@ -104,6 +211,7 @@ function createCaptureHelper() {
       child = undefined
       ready = undefined
       rejectReady = undefined
+      clearIdle()
       failReady(error)
       failPending(error)
     }
@@ -113,36 +221,50 @@ function createCaptureHelper() {
       const tail = stderrTail.trim().slice(-500)
       settleFailure(new Error(`capture helper exited (${signal ?? code})${tail === '' ? '' : `: ${tail}`}`))
     })
-    return proc
+  }
+
+  const scheduleIdle = () => {
+    clearIdle()
+    if (stopped || child === undefined) return
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined
+      if (pending !== undefined) return
+      reset('capture helper idle timeout')
+    }, idleTimeoutMs)
+    idleTimer.unref?.()
   }
 
   const capture = async (scope) => {
     if (stopped) throw new Error('capture helper stopped')
-    start()
-    if (ready === undefined) throw new Error('capture helper unavailable')
-    await ready
-    const proc = child
-    if (proc === undefined || proc.stdin.destroyed) throw new Error('capture helper unavailable')
-    const token = randomUUID()
-    const output = await new Promise((resolve, reject) => {
-      pending = { token, resolve, reject }
-      proc.stdin.write(`CAPTURE\t${scope}\t${token}\n`, 'utf8', (error) => {
-        if (error !== null && error !== undefined && pending?.token === token) {
-          pending = undefined
-          reject(error)
-        }
-      })
-    })
+    clearIdle()
     try {
-      return await readFile(output)
+      await start()
+      if (ready === undefined) throw new Error('capture helper unavailable')
+      await ready
+      const proc = child
+      if (proc === undefined || proc.stdin.destroyed) throw new Error('capture helper unavailable')
+      const token = randomUUID()
+      const output = await new Promise((resolve, reject) => {
+        pending = { token, resolve, reject }
+        proc.stdin.write(`CAPTURE\t${scope}\t${token}\n`, 'utf8', (error) => {
+          if (error !== null && error !== undefined && pending?.token === token) {
+            pending = undefined
+            reject(error)
+          }
+        })
+      })
+      try {
+        return await readFile(output)
+      } finally {
+        await rm(output, { force: true }).catch(() => {})
+      }
     } finally {
-      await rm(output, { force: true }).catch(() => {})
+      scheduleIdle()
     }
   }
 
-  const ensure = () => { start() }
-
   const reset = (reason = 'capture helper restarted') => {
+    clearIdle()
     const proc = child
     child = undefined
     ready = undefined
@@ -158,7 +280,7 @@ function createCaptureHelper() {
     reset('capture helper stopped')
   }
 
-  return { capture, ensure, reset, stop }
+  return { capture, reset, stop }
 }
 
 /**
@@ -170,8 +292,8 @@ export function apply(ctx) {
   let queue = Promise.resolve()
 
   ctx.effect(() => {
-    // Warm the helper at plugin load so the first screenshot is fast too.
-    helper.ensure()
+    // Do not start a worker while the plugin is merely loaded: the first
+    // screenshot starts it on demand, and it exits again after being idle.
     return () => { helper.stop() }
   }, 'quick-screenshot: capture helper')
 

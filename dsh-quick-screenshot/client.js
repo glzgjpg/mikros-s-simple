@@ -852,8 +852,8 @@ window.__ModuleLoader__.load({
         zh, en, ja: en, es: en, fr: en, de: en, ru: en, pt: en,
       }), 'quick-screenshot: locale dictionaries')
 
-      // Host capture uses Windows PowerShell and System.Drawing. Keep the
-      // command and button out of unsupported runtimes instead of failing on use.
+      // Host capture uses the native GDI+ helper, with PowerShell as fallback.
+      // Keep the command and button out of unsupported runtimes.
       if (ctx.shortcuts.runtime !== 'desktop' || ctx.shortcuts.platform !== 'windows') return
 
       const notify = (sessionId, text) => {

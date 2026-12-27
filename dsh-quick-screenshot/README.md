@@ -23,16 +23,22 @@ to the current conversation's attachment tray as an unsent draft, keeping any
 text already in the composer. Escape cancels; Enter adds the selection (or the
 whole image). Nothing is sent automatically.
 
-## Speed
+## Speed and memory
 
-The Host starts one persistent PowerShell/GDI+ capture worker when the plugin
-loads, instead of starting PowerShell and compiling its Win32 helper on every
-click. On this machine, helper capture went from roughly 650 ms per shot to
-about 65 ms after the one-time worker start (about 0.8 s). The tray path also
+The Host no longer keeps PowerShell alive. On first use it compiles a small
+C#/GDI+ helper with the .NET Framework compiler bundled with Windows, then
+reuses that process for repeated captures. On this machine:
+
+- First capture, including compilation: about 0.63 s.
+- Subsequent captures: about 45–60 ms.
+- Helper working set: 18–26 MB (private memory about 16 MB).
+- After 60 seconds without a capture, the helper exits. The plugin then owns
+  no capture process; the next capture starts it again in about 0.14 s.
+
+If the compiler is missing or blocked, the Host falls back to the earlier
+PowerShell worker, which still works but uses more memory. The tray path also
 waits about 70 ms for the native menu to close before it captures; the global
-hotkey starts its capture immediately. The hidden
-worker remains as one PowerShell process while DSH and the plugin are loaded,
-using about 74 MB working set on this machine in exchange for warm captures.
+hotkey starts its capture immediately.
 
 ## Desktop tray integration
 
@@ -69,8 +75,10 @@ replaces) in `lib/main.js`.
 
 ## Requirements and limits
 
-- Windows Desktop only. The host captures through Windows PowerShell and
-  System.Drawing, so no extra package or screen-sharing permission is needed.
+- Windows Desktop only. The Host captures through GDI+ and, on first use,
+  compiles `capture-helper.cs` with the .NET Framework 4.x `csc.exe` bundled
+  with Windows. If that compiler is unavailable, it falls back to Windows
+  PowerShell. No extra package or screen-sharing permission is needed.
 - The shortcut only runs while the DSH desktop window is active. It is not an
   operating-system-wide global hotkey. Use **Ctrl+Alt+Shift+Q** or the tray
   entry for that; both require DSH to be running in the background.
