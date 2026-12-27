@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Quick screenshot",
-    "description": "Adds a Screenshot button to the message composer and registers Ctrl+Shift+S. With the companion desktop hook installed, you can also right-click the DeepSeek Harness icon in the taskbar notification area and choose Take screenshot and add to chat. After capturing, drag to choose part of the screenshot or add it whole; the PNG enters the current conversation's attachment tray as an unsent draft. The tray entry can capture the whole desktop while DSH is in the background, then brings DSH forward. Windows Desktop only; change the shortcut in Settings."
+    "description": "Adds a Screenshot button to the message composer and registers Ctrl+Shift+S. With the companion desktop hook installed, Ctrl+Alt+Shift+Q works system-wide while DSH is running, and the DeepSeek Harness taskbar icon gains a Take screenshot and add to chat entry. After capturing, drag to choose part of the screenshot or add it whole; the PNG enters the current conversation's attachment tray and is not sent automatically. The global hotkey and tray entry can capture the whole desktop while DSH is in the background, then bring DSH forward. Windows Desktop only."
   }
 }

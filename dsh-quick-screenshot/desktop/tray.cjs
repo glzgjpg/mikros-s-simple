@@ -4,14 +4,16 @@
  * Desktop main-process companion for the quick-screenshot bundle.
  *
  * The stock tray menu is hard-coded to Open and Quit. This module adds one
- * entry to that exact menu without owning a second tray icon. The actual
- * screenshot and attachment still come from the installed Client plugin.
+ * entry to that exact menu without owning a second tray icon, and registers a
+ * system-wide capture hotkey. The actual screenshot and attachment still come
+ * from the installed Client plugin.
  */
 
-const { BrowserWindow, Menu } = require('electron')
+const { app, BrowserWindow, globalShortcut, Menu } = require('electron')
 
 const bridgeName = '__dshQuickScreenshot'
 const logPrefix = '[quick-screenshot]'
+const globalHotkey = 'CommandOrControl+Alt+Shift+Q'
 let running = false
 
 function appWindow() {
@@ -114,4 +116,19 @@ function install() {
   globalThis.__dshQuickScreenshotTrayInstalled = true
 }
 
+function installGlobalHotkey() {
+  if (globalThis.__dshQuickScreenshotHotkeyInstalled === true) return
+  globalThis.__dshQuickScreenshotHotkeyInstalled = true
+  app.whenReady().then(() => {
+    const registered = globalShortcut.register(globalHotkey, () => { void runQuickScreenshot() })
+    if (!registered) {
+      console.warn(`${logPrefix} global hotkey could not be registered: ${globalHotkey}`)
+    }
+  }).catch((error) => {
+    console.warn(`${logPrefix} global hotkey setup failed`, error)
+  })
+  app.on('will-quit', () => { globalShortcut.unregister(globalHotkey) })
+}
+
+installGlobalHotkey()
 install()
